@@ -1459,6 +1459,72 @@ def get_default_headers():
     }
 
 
+class _PreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Preserve method and payload on HTTP 307/308 redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Return a Request preserving method and payload on 307/308 redirects."""
+        if code in (307, 308) and req.get_method() not in ("GET", "HEAD"):
+            return urllib.request.Request(
+                newurl.replace(" ", "%20"),
+                data=req.data,
+                headers=dict(req.headers),
+                method=req.get_method(),
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_PreservingRedirectHandler)
+
+
+def _prepare_http_request(
+    domain: str,
+    request_type: str,
+    path: str,
+    params: dict | None,
+    files: tuple | list | None,
+    headers: dict | None,
+    charset: str,
+) -> urllib.request.Request:
+    """Build a ``urllib.request.Request`` preserving HTTP default for plain hosts."""
+    params = {} if params is None else params
+    if files:
+        content_type, body = encode_multipart_formdata(iter(params.items()), files)
+        body_bytes: bytes | None = body
+    else:
+        encoded = urllib.parse.urlencode(
+            {key: safe_str(val, charset) for key, val in params.items()}
+        )
+        body_bytes = encoded.encode(charset)
+
+    if headers is None:
+        headers = get_default_headers()
+        if request_type == "GET":
+            if body_bytes:
+                path += ("&" if "?" in path else "?") + body_bytes.decode(charset)
+            body_bytes = None
+        elif files:
+            headers["Content-Type"] = content_type.decode("ascii")
+        else:
+            headers.update(
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "text/plain",
+                }
+            )
+
+    base = domain if "://" in domain else f"http://{domain}"
+    scheme = urllib.parse.urlsplit(base).scheme
+    if scheme not in ("http", "https"):
+        raise urllib.error.URLError(f"Unsupported URL scheme: {scheme!r}")
+    uri = base.rstrip("/") + (path if path.startswith("/") else f"/{path}")
+    return urllib.request.Request(
+        uri, data=body_bytes, headers=headers, method=request_type
+    )
+
+
 def http_request(
     parent=None,
     domain=None,
@@ -1471,82 +1537,28 @@ def http_request(
     failure_msg="",
     silent=False,
 ):
-    """HTTP request wrapper."""
-    if params is None:
-        params = {}
-    if files:
-        content_type, params = encode_multipart_formdata(iter(params.items()), files)
-    else:
-        for key in params:
-            params[key] = safe_str(params[key], charset)
-        params = urllib.parse.urlencode(params)
-    if headers is None:
-        headers = get_default_headers()
-        if request_type == "GET":
-            path += "?" + params
-            params = None
-        elif files:
-            headers.update(
-                {"Content-Type": content_type, "Content-Length": str(len(params))}
-            )
-        else:
-            headers.update(
-                {
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Accept": "text/plain",
-                }
-            )
-    conn = http.client.HTTPConnection(domain)
+    """HTTP/HTTPS request wrapper following redirects."""
     try:
-        conn.request(request_type, path, params, headers)
-        resp = conn.getresponse()
-    except (OSError, http.client.HTTPException) as exception:
+        req = _prepare_http_request(
+            domain, request_type, path, params, files, headers, charset
+        )
+        return _HTTP_OPENER.open(req)
+    except urllib.error.HTTPError as resp:
+        status_text = f"{resp.status} {resp.reason}"
         msg = " ".join(
-            [
-                failure_msg,
-                lang.getstr(
-                    "connection.fail", " ".join([str(arg) for arg in exception.args])
-                ),
-            ]
+            [failure_msg, lang.getstr("connection.fail.http", status_text)]
         ).strip()
+        msg = f"{msg}\n{req.full_url}"
         print(msg)
-        if not silent:
-            wx.CallAfter(
-                InfoDialog,
-                parent,
-                msg=msg,
-                ok=lang.getstr("ok"),
-                bitmap=get_icon(32, "dialog-error"),
-                log=False,
+        html = universal_newlines(resp.read().strip().decode(charset, "replace"))
+        resp.close()
+        for tag in ("script", "style"):
+            html = re.sub(
+                rf"<{tag}.*?</{tag}>",
+                f"<!-- {tag.upper()} removed -->",
+                html,
+                flags=re.I | re.S,
             )
-        return False
-    if resp.status >= 400:
-        uri = "http://" + domain + path
-        msg = (
-            " ".join(
-                [
-                    failure_msg,
-                    lang.getstr(
-                        "connection.fail.http",
-                        " ".join([str(resp.status), resp.reason]),
-                    ),
-                ]
-            ).strip()
-            + "\n"
-            + uri
-        )
-        print(msg)
-        html = universal_newlines(resp.read().strip())
-        html = re.sub(
-            re.compile(r"<script.*?</script>", re.I | re.S),
-            "<!-- SCRIPT removed -->",
-            html,
-        )
-        html = re.sub(
-            re.compile(r"<style.*?</style>", re.I | re.S),
-            "<!-- STYLE removed -->",
-            html,
-        )
         print(html)
         if not silent:
             wx.CallAfter(
@@ -1559,7 +1571,20 @@ def http_request(
                 log=False,
             )
         return False
-    return resp
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exception:
+        reason = " ".join([str(arg) for arg in exception.args])
+        msg = " ".join([failure_msg, lang.getstr("connection.fail", reason)]).strip()
+        print(msg)
+        if not silent:
+            wx.CallAfter(
+                InfoDialog,
+                parent,
+                msg=msg,
+                ok=lang.getstr("ok"),
+                bitmap=get_icon(32, "dialog-error"),
+                log=False,
+            )
+        return False
 
 
 def insert_ti_patches_omitting_RGB_duplicates(cgats1, cgats2_path, logfn=print):
