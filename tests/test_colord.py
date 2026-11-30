@@ -226,3 +226,62 @@ def test_query_colord_gi_for_newly_added_profile_timeout_reports_error(
         colord.query_colord_gi_for_newly_added_profile(
             client, "icc-123", filename=PROFILE_FILENAME, timeout=2
         )
+
+
+def test_find_maps_gio_not_found_and_query_errors(monkeypatch):
+    """Gio GLib.Error remote D-Bus errors map to CDObjectNotFoundError / CDObjectQueryError."""
+    Gio = pytest.importorskip("gi.repository.Gio")
+    GLib = pytest.importorskip("gi.repository.GLib")
+    from DisplayCAL import util_dbus
+
+    class FakeColord(util_dbus.DBusObject):
+        def __init__(self, exc):
+            self._exc = exc
+
+        def find_device_by_id(self, *_args):
+            raise self._exc
+
+    not_found = GLib.Error.new_literal(
+        Gio.io_error_quark(),
+        "GDBus.Error:org.freedesktop.ColorManager.NotFound: device does not exist",
+        36,
+    )
+    monkeypatch.setattr(colord, "Colord", FakeColord(not_found))
+    with pytest.raises(colord.CDObjectNotFoundError):
+        colord.find("device-by-id", "xrandr-test")
+
+    other_dbus_err = GLib.Error.new_literal(
+        Gio.io_error_quark(),
+        "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: unknown",
+        36,
+    )
+    monkeypatch.setattr(colord, "Colord", FakeColord(other_dbus_err))
+    with pytest.raises(colord.CDObjectQueryError) as exc_info:
+        colord.find("device-by-id", "xrandr-test")
+    assert not isinstance(exc_info.value, colord.CDObjectNotFoundError)
+
+    dbo_err = util_dbus.DBusObjectError(other_dbus_err, "org.freedesktop.ColorManager")
+    assert dbo_err.get_dbus_name() == "org.freedesktop.DBus.Error.ServiceUnknown"
+
+
+def test_device_id_from_edid_hash_ignores_not_found_silently(monkeypatch):
+    """Missing OutputEdidMd5 in colord falls back silently without emitting a warning."""
+    import warnings
+    from DisplayCAL import util_dbus
+
+    class FakeColord(util_dbus.DBusObject):
+        def __init__(self):
+            pass
+
+    monkeypatch.setattr(colord, "Colord", FakeColord())
+    monkeypatch.setattr(colord, "device_ids", {})
+
+    def raise_not_found(*_args, **_kwargs):
+        raise colord.CDObjectNotFoundError("not found")
+
+    monkeypatch.setattr(colord, "find", raise_not_found)
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        assert colord.device_id_from_edid_hash({"hash": "deadbeef"}, query=True) is None
+        assert recorded == []
